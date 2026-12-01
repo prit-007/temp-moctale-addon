@@ -572,6 +572,14 @@ MANIFEST: dict[str, Any] = {
     ),
     "types": ["movie", "series"],
     "behaviorHints": {"adult": False},
+    "stremioAddonsConfig": {
+        "issuer": "https://stremio-addons.net",
+        "signature": (
+            "eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4Q0JDLUhTMjU2In0.."
+            "A_mT8oWEHmbSxSFY-xYoEw.TYHYYdXldBfCD5f0P1zlI0XzI8RRRkNY5pmrcxm6dLT5CZMKkXtHc95J-szC5UBPfOuTAykEOn26QwNx89XS2TBn1KAwdHWlw_cs3p8lTVGxp7kpMLOW3SUy-QjqvGfk."
+            "XTrb20R90vi3H1Nj4wZR1g"
+        ),
+    },
     "resources": [
         {"name": "catalog", "types": ["movie", "series"], "idPrefixes": ["moctale"]},
         {"name": "meta", "types": ["movie", "series"], "idPrefixes": ["tt", SLUG_PREFIX]},

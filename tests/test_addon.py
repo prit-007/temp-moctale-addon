@@ -88,6 +88,8 @@ def test_manifest_exposes_catalogs_and_resources() -> None:
     assert "Unofficial" in manifest["description"]
     assert manifest["logo"].endswith("/logo.png")
     assert manifest["background"].endswith("/background.png")
+    assert manifest["stremioAddonsConfig"]["issuer"] == "https://stremio-addons.net"
+    assert manifest["stremioAddonsConfig"]["signature"].startswith("eyJhbGciOiJkaXIi")
     assert {"catalog", "meta", "stream"} == {item["name"] for item in manifest["resources"]}
     catalog_ids = {item["id"] for item in manifest["catalogs"]}
     assert {"moctale_trending", "moctale_verdict", "moctale_genre", "moctale_search"} <= catalog_ids
