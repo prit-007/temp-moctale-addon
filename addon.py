@@ -1,0 +1,547 @@
+"""Stremio add-on exposing Moctale catalogs, metadata and review links."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from difflib import SequenceMatcher
+from typing import Any
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+from fastapi import FastAPI, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
+
+import api_client as moctale
+from cache_store import cached_or_refresh
+from cache_store import PersistentCache, RateLimiter
+from poster import badge_poster
+
+CINEMETA = "https://v3-cinemeta.strem.io"
+IMDB_SUGGEST = "https://v2.sg.media-imdb.com/suggestion"
+SLUG_PREFIX = "moctale:"
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "http://127.0.0.1:7000").rstrip("/")
+USER_AGENT = "Mozilla/5.0 (compatible; MoctaleStremioAddon/1.0)"
+VERDICTS = {
+    "perfection": "PERFECT",
+    "perfect": "PERFECT",
+    "go for it": "POSITIVE",
+    "positive": "POSITIVE",
+    "timepass": "NEUTRAL",
+    "neutral": "NEUTRAL",
+    "skip": "NEGATIVE",
+    "skip it": "NEGATIVE",
+    "negative": "NEGATIVE",
+}
+
+cache = PersistentCache(default_ttl=7 * 24 * 3600)
+short_cache = PersistentCache(default_ttl=3600)
+moctale_limiter = RateLimiter(4, 6)
+lookup_limiter = RateLimiter(8, 16)
+
+app = FastAPI(title="Moctale Stremio Add-on")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET"],
+    allow_headers=["*"],
+)
+
+
+def _json_url(url: str) -> dict[str, Any] | None:
+    for attempt in range(3):
+        lookup_limiter.acquire()
+        try:
+            request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+            with urlopen(request, timeout=12) as response:
+                return json.load(response)
+        except Exception:
+            if attempt < 2:
+                time.sleep(0.3 * (2**attempt))
+    return None
+
+
+def _normalize(text: str) -> str:
+    text = unicodedata.normalize("NFKD", str(text)).encode("ascii", "ignore").decode().lower()
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return re.sub(r"\b(the|a|an)\b", "", text).strip()
+
+
+def _year(value: Any) -> int | None:
+    match = re.search(r"\d{4}", str(value or ""))
+    return int(match.group(0)) if match else None
+
+
+def cinemeta_meta(imdb_id: str, content_type: str) -> dict[str, Any] | None:
+    key = f"cinemeta:{imdb_id}"
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    payload = _json_url(f"{CINEMETA}/meta/{content_type}/{imdb_id}.json")
+    meta = (payload or {}).get("meta")
+    if not isinstance(meta, dict) or not meta.get("name"):
+        return None
+    return cache.set(key, meta)
+
+
+def imdb_search(title: str, content_type: str, year: int | None) -> str | None:
+    key = f"imdbsearch:{content_type}:{_normalize(title)}:{year}"
+    cached = cache.get(key)
+    if cached is not None:
+        return cached or None
+    first = re.sub(r"[^a-z0-9]", "", title.lower())[:1] or "a"
+    payload = _json_url(f"{IMDB_SUGGEST}/{first}/{quote(title)}.json")
+    target = _normalize(title)
+    candidates: list[tuple[float, str]] = []
+    for entry in (payload or {}).get("d", []):
+        imdb_id = str(entry.get("id") or "")
+        if not imdb_id.startswith("tt"):
+            continue
+        kind = str(entry.get("q") or "").lower()
+        if content_type == "movie" and "series" in kind:
+            continue
+        if content_type == "series" and "series" not in kind:
+            continue
+        name_score = SequenceMatcher(None, target, _normalize(entry.get("l") or "")).ratio()
+        if name_score < 0.9:
+            continue
+        score = name_score
+        other_year = entry.get("y")
+        if year and other_year:
+            delta = abs(year - int(other_year))
+            score += 0.5 if delta <= 1 else 0.15 if delta <= 3 else -0.6
+        score += min(int(entry.get("rank") or 10000), 10000) / 100000
+        candidates.append((score, imdb_id))
+
+    for score, imdb_id in sorted(candidates, key=lambda pair: -pair[0]):
+        if score < 0.95:
+            break
+        meta_data = cinemeta_meta(imdb_id, content_type)
+        if not meta_data:
+            continue
+        if str(meta_data.get("type") or content_type) != content_type:
+            continue
+        if SequenceMatcher(None, target, _normalize(meta_data.get("name") or "")).ratio() < 0.9:
+            continue
+        return cache.set(key, imdb_id)
+    return cache.set(key, "", ttl=24 * 3600)
+
+
+def _slug_for_item(item: moctale.CatalogItem) -> str:
+    key = f"slug:{item.slug}"
+    cached = cache.get(key)
+    if cached:
+        return cached
+    imdb_id = imdb_search(item.title, item.kind, item.year)
+    resolved = imdb_id or f"{SLUG_PREFIX}{item.slug}"
+    if imdb_id:
+        cache.set(f"imdb:{imdb_id}", item.slug)
+    return cache.set(key, resolved)
+
+
+def _slug_for_imdb(imdb_id: str, content_type: str, session: Any) -> str | None:
+    key = f"imdb:{imdb_id}"
+    cached = cache.get(key)
+    if cached is not None:
+        return cached or None
+    meta_data = cinemeta_meta(imdb_id, content_type)
+    if not meta_data:
+        return None
+    name = str(meta_data.get("name") or "")
+    year = _year(meta_data.get("year"))
+    target = _normalize(name)
+    best_slug: str | None = None
+    best_score = 0.0
+    try:
+        for page in _search_pages(name, 2, session):
+            for item in page.items:
+                if item.kind != content_type:
+                    continue
+                name_score = SequenceMatcher(None, target, _normalize(item.title)).ratio()
+                if name_score < 0.9:
+                    continue
+                if item.year and year:
+                    if abs(item.year - year) > 1:
+                        continue
+                    score = name_score + 0.1
+                else:
+                    if name_score < 0.97:
+                        continue
+                    score = name_score
+                if score > best_score:
+                    best_score, best_slug = score, item.slug
+    except moctale.MoctaleError:
+        return cache.set(key, "", ttl=6 * 3600)
+    if best_score < 0.9 or not best_slug:
+        return cache.set(key, "", ttl=6 * 3600)
+    cache.set(key, best_slug)
+    cache.set(f"slug:{best_slug}", imdb_id)
+    return best_slug
+
+
+def _resolve_slug(content_type: str, content_id: str, session: Any) -> str | None:
+    if content_id.startswith(SLUG_PREFIX):
+        return content_id[len(SLUG_PREFIX):]
+    return _slug_for_imdb(content_id, content_type, session)
+
+
+def _detail(slug: str, session: Any) -> moctale.ContentDetail | None:
+    key = f"detail:{slug}"
+    cached = short_cache.get(key)
+    if cached is not None:
+        return cached
+    for attempt in range(3):
+        moctale_limiter.acquire()
+        try:
+            detail = moctale.fetch_content_detail(slug, session)
+            moctale_limiter.acquire()
+            try:
+                schema = moctale.fetch_schema_rating(slug, session)
+            except Exception:
+                schema = None
+            if schema and schema.get("ratingValue") is not None:
+                detail = replace(
+                    detail,
+                    meter=replace(
+                        detail.meter,
+                        score=int(schema["ratingValue"]),
+                        vote_count=int(schema.get("ratingCount") or detail.meter.vote_count),
+                    ),
+                )
+            return short_cache.set(key, detail)
+        except moctale.MoctaleError:
+            if attempt < 2:
+                time.sleep(0.5 * (2**attempt))
+    return None
+
+
+def _search_page(query: str, page_number: int, session: Any) -> moctale.SearchPage:
+    key = f"searchpage:{query}:{page_number}"
+
+    def load() -> moctale.SearchPage:
+        moctale_limiter.acquire()
+        return moctale.fetch_search_page(query, page_number, session)
+
+    return cached_or_refresh(short_cache, key, load)
+
+
+def _search_pages(query: str, max_pages: int, session: Any) -> list[moctale.SearchPage]:
+    pages: list[moctale.SearchPage] = []
+    for page_number in range(1, max_pages + 1):
+        page = _search_page(query, page_number, session)
+        pages.append(page)
+        if not page.has_next:
+            break
+    return pages
+
+
+def _homepage_rows() -> list[moctale.CatalogRow]:
+    def load() -> list[moctale.CatalogRow]:
+        session = moctale._new_session()
+        try:
+            moctale_limiter.acquire()
+            return moctale.fetch_homepage_catalog(session)
+        finally:
+            session.close()
+
+    return cached_or_refresh(short_cache, "homepage", load)
+
+
+def _poster_url(content_type: str, content_id: str) -> str:
+    return f"{PUBLIC_URL}/poster/{content_type}/{quote(content_id, safe=':')}.png"
+
+
+def _preview(item: moctale.CatalogItem) -> dict[str, Any]:
+    result = item.to_stremio()
+    result["id"] = _slug_for_item(item)
+    result["poster"] = _poster_url(item.kind, result["id"])
+    result["description"] = item.caption or f"More on Moctale: {item.detail_url}"
+    return result
+
+
+def _previews(items: list[moctale.CatalogItem]) -> list[dict[str, Any]]:
+    unique: dict[str, moctale.CatalogItem] = {}
+    for item in items:
+        unique.setdefault(item.slug, item)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(_preview, unique.values()))
+
+
+def _meter_text(detail: moctale.ContentDetail) -> str:
+    meter = detail.meter
+    label = meter.verdict_label or "Unrated"
+    return f"Moctale Meter: {meter.score}% {label} ({meter.vote_count:,} votes)"
+
+
+def _filtered_items(
+    content_type: str, verdict: str | None, genre: str | None
+) -> list[tuple[moctale.CatalogItem, moctale.ContentDetail]]:
+    key = f"filtered:{content_type}:{verdict}:{genre}"
+    cached = short_cache.get(key)
+    if cached is not None:
+        return cached
+    session = moctale._new_session()
+    try:
+        items = [
+            item for row in _homepage_rows() for item in row.items if item.kind == content_type
+        ]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            details = list(pool.map(lambda item: _detail(item.slug, session), items))
+        pairs: list[tuple[moctale.CatalogItem, moctale.ContentDetail]] = []
+        for item, detail in zip(items, details):
+            if not detail:
+                continue
+            if verdict and detail.meter.verdict != VERDICTS.get(verdict.lower(), verdict.upper()):
+                continue
+            if genre and genre.lower() not in {name.lower() for name in detail.genres}:
+                continue
+            pairs.append((item, detail))
+        pairs.sort(key=lambda pair: -pair[1].meter.score)
+        return short_cache.set(key, pairs)
+    finally:
+        session.close()
+
+
+MANIFEST: dict[str, Any] = {
+    "id": "org.moctale.stremio",
+    "version": "1.1.0",
+    "name": "Moctale",
+    "description": "Moctale-ranked catalogs, meter-badged posters, reviews and a one-click Moctale link.",
+    "types": ["movie", "series"],
+    "resources": [
+        {"name": "catalog", "types": ["movie", "series"], "idPrefixes": ["moctale"]},
+        {"name": "meta", "types": ["movie", "series"], "idPrefixes": ["tt", SLUG_PREFIX]},
+        {"name": "stream", "types": ["movie", "series"], "idPrefixes": ["tt", SLUG_PREFIX]},
+    ],
+    "catalogs": [
+        {"type": "movie", "id": "moctale_trending", "name": "Moctale — Trending Now"},
+        {"type": "series", "id": "moctale_series", "name": "Moctale — Series"},
+        {"type": "movie", "id": "moctale_perfection", "name": "Moctale — Perfection"},
+        {
+            "type": "movie",
+            "id": "moctale_verdict",
+            "name": "Moctale — By Verdict",
+            "extra": [
+                {
+                    "name": "verdict",
+                    "isRequired": True,
+                    "options": ["Perfection", "Go For It", "Timepass", "Skip"],
+                },
+                {"name": "skip", "isRequired": False},
+            ],
+        },
+        {
+            "type": "series",
+            "id": "moctale_verdict_series",
+            "name": "Moctale — Series By Verdict",
+            "extra": [
+                {
+                    "name": "verdict",
+                    "isRequired": True,
+                    "options": ["Perfection", "Go For It", "Timepass", "Skip"],
+                },
+                {"name": "skip", "isRequired": False},
+            ],
+        },
+        {
+            "type": "movie",
+            "id": "moctale_genre",
+            "name": "Moctale — By Genre",
+            "extra": [
+                {"name": "genre", "isRequired": True},
+                {"name": "skip", "isRequired": False},
+            ],
+        },
+        {
+            "type": "movie",
+            "id": "moctale_search",
+            "name": "Moctale Search",
+            "extra": [
+                {"name": "search", "isRequired": False},
+                {"name": "skip", "isRequired": False},
+            ],
+        },
+    ],
+}
+
+
+@app.get("/")
+def index() -> dict[str, Any]:
+    return {
+        "name": "Moctale Stremio Add-on",
+        "manifest": "/manifest.json",
+        "health": "/health",
+        "endpoints": [
+            "/catalog/{type}/{id}.json",
+            "/meta/{type}/{id}.json",
+            "/stream/{type}/{id}.json",
+            "/poster/{type}/{id}.png",
+        ],
+    }
+
+
+@app.get("/health")
+def health() -> dict[str, Any]:
+    return {"status": "ok", "cleared_expired_entries": short_cache.clear_expired()}
+
+
+@app.get("/manifest.json")
+def manifest() -> dict[str, Any]:
+    return MANIFEST
+
+
+@app.get("/catalog/{content_type}/{catalog_id}.json")
+def catalog(
+    content_type: str,
+    catalog_id: str,
+    search: str | None = Query(default=None),
+    skip: int = Query(default=0, ge=0),
+    verdict: str | None = Query(default=None),
+    genre: str | None = Query(default=None),
+) -> dict[str, Any]:
+    key = f"catalog:{catalog_id}:{content_type}:{search}:{skip}:{verdict}:{genre}"
+    cached = short_cache.get(key)
+    if cached is not None:
+        return {"metas": cached}
+
+    if catalog_id == "moctale_search":
+        if not search:
+            return {"metas": []}
+        session = moctale._new_session()
+        try:
+            items: list[moctale.CatalogItem] = []
+            page_number = 1
+            while len(items) < skip + 20 and page_number <= 5:
+                page = _search_page(search, page_number, session)
+                items.extend(page.items)
+                if not page.has_next:
+                    break
+                page_number += 1
+        finally:
+            session.close()
+        metas = _previews(items[skip : skip + 20])
+    elif catalog_id == "moctale_perfection":
+        pairs = _filtered_items(content_type, "PERFECT", None)
+        metas = [_preview(item) for item, _ in pairs[skip : skip + 20]]
+    elif catalog_id in ("moctale_verdict", "moctale_verdict_series", "moctale_genre"):
+        pairs = _filtered_items(content_type, verdict, genre)
+        metas = [_preview(item) for item, _ in pairs[skip : skip + 20]]
+    else:
+        items = [
+            item for row in _homepage_rows() for item in row.items if item.kind == content_type
+        ]
+        metas = _previews(items)
+
+    return {"metas": short_cache.set(key, metas)}
+
+
+@app.get("/poster/{content_type}/{content_id}.png")
+def poster(content_type: str, content_id: str) -> Response:
+    session = moctale._new_session()
+    try:
+        slug = _resolve_slug(content_type, content_id, session)
+        detail = _detail(slug, session) if slug else None
+        if not detail:
+            return Response(status_code=404)
+        key = f"poster:{slug}:{detail.meter.score}:{detail.meter.vote_count}"
+        data = short_cache.get(key)
+        if data is None:
+            data = badge_poster(detail)
+            short_cache.set(key, data)
+        return Response(
+            content=data,
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+    finally:
+        session.close()
+
+
+@app.get("/meta/{content_type}/{content_id}.json")
+def meta(content_type: str, content_id: str) -> dict[str, Any]:
+    session = moctale._new_session()
+    try:
+        if content_id.startswith(SLUG_PREFIX):
+            detail = _detail(content_id[len(SLUG_PREFIX):], session)
+            if not detail:
+                return {"meta": None}
+            result = detail.to_stremio()
+            result["id"] = content_id
+            result["poster"] = _poster_url(content_type, content_id)
+        else:
+            meta_data = cinemeta_meta(content_id, content_type)
+            result = dict(meta_data) if meta_data else {
+                "id": content_id,
+                "type": content_type,
+                "name": content_id,
+            }
+            slug = _slug_for_imdb(content_id, content_type, session)
+            if not slug:
+                return {"meta": result}
+            detail = _detail(slug, session)
+            if not detail:
+                return {"meta": result}
+            result["background"] = result.get("background") or detail.banner_url
+            result["description"] = "\n\n".join(
+                part for part in (result.get("description"), _meter_text(detail)) if part
+            )
+        result["links"] = list(result.get("links") or []) + [
+            {
+                "name": "Read reviews on Moctale",
+                "category": "Moctale",
+                "url": detail.detail_url,
+            }
+        ]
+        return {"meta": result}
+    finally:
+        session.close()
+
+
+@app.get("/stream/{content_type}/{content_id}.json")
+def stream(content_type: str, content_id: str) -> dict[str, Any]:
+    session = moctale._new_session()
+    try:
+        slug = _resolve_slug(content_type, content_id, session)
+        if not slug:
+            return {"streams": []}
+        detail = _detail(slug, session)
+        if not detail:
+            return {"streams": []}
+        streams: list[dict[str, Any]] = [
+            {
+                "name": "Moctale Meter",
+                "description": f"{_meter_text(detail)}\nTap to open on Moctale",
+                "externalUrl": detail.detail_url,
+            }
+        ]
+        review = next((item for item in detail.reviews if item.text), None)
+        if review:
+            snippet = " ".join(review.text.split())
+            streams.append(
+                {
+                    "name": "Moctale Review",
+                    "description": f'"{snippet[:200]}" — {review.author}\n{review.verdict_label or ""}',
+                    "externalUrl": detail.detail_url,
+                }
+            )
+        count = len(detail.reviews)
+        streams.append(
+            {
+                "name": "Moctale Reviews",
+                "description": (
+                    f"Read {count} community reviews on Moctale"
+                    if count
+                    else "No community reviews yet — open Moctale for details"
+                ),
+                "externalUrl": detail.detail_url,
+            }
+        )
+        return {"streams": streams}
+    finally:
+        session.close()
