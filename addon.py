@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
 import unicodedata
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from difflib import SequenceMatcher
@@ -14,7 +16,7 @@ from typing import Any
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 
@@ -26,7 +28,7 @@ from poster import badge_poster
 CINEMETA = "https://v3-cinemeta.strem.io"
 IMDB_SUGGEST = "https://v2.sg.media-imdb.com/suggestion"
 SLUG_PREFIX = "moctale:"
-PUBLIC_URL = os.environ.get("PUBLIC_URL", "http://127.0.0.1:7000").rstrip("/")
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 USER_AGENT = "Mozilla/5.0 (compatible; MoctaleStremioAddon/1.0)"
 VERDICTS = {
     "perfection": "PERFECT",
@@ -45,6 +47,12 @@ short_cache = PersistentCache(default_ttl=3600)
 moctale_limiter = RateLimiter(4, 6)
 lookup_limiter = RateLimiter(8, 16)
 
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
+logger = logging.getLogger("moctale.addon")
+
 app = FastAPI(title="Moctale Stremio Add-on")
 app.add_middleware(
     CORSMiddleware,
@@ -52,6 +60,50 @@ app.add_middleware(
     allow_methods=["GET"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def request_logger(request: Request, call_next: Any) -> Any:
+    request_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:12]
+    client = (
+        request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        or (request.client.host if request.client else "-")
+    )
+    query = str(request.query_params)
+    if len(query) > 300:
+        query = f"{query[:300]}..."
+    started = time.perf_counter()
+    logger.info(
+        "request.start id=%s method=%s path=%s query=%s client=%s",
+        request_id,
+        request.method,
+        request.url.path,
+        query or "-",
+        client,
+    )
+    try:
+        response = await call_next(request)
+    except Exception:
+        duration = (time.perf_counter() - started) * 1000
+        logger.exception(
+            "request.error id=%s method=%s path=%s duration_ms=%.0f",
+            request_id,
+            request.method,
+            request.url.path,
+            duration,
+        )
+        raise
+    duration = (time.perf_counter() - started) * 1000
+    response.headers["x-request-id"] = request_id
+    logger.info(
+        "request.end id=%s method=%s path=%s status=%s duration_ms=%.0f",
+        request_id,
+        request.method,
+        request.url.path,
+        response.status_code,
+        duration,
+    )
+    return response
 
 
 def _json_url(url: str) -> dict[str, Any] | None:
@@ -253,24 +305,36 @@ def _homepage_rows() -> list[moctale.CatalogRow]:
     return cached_or_refresh(short_cache, "homepage", load)
 
 
-def _poster_url(content_type: str, content_id: str) -> str:
-    return f"{PUBLIC_URL}/poster/{content_type}/{quote(content_id, safe=':')}.png"
+def _base_url(request: Request) -> str:
+    if PUBLIC_URL:
+        return PUBLIC_URL
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+    host = (
+        request.headers.get("x-forwarded-host")
+        or request.headers.get("host")
+        or request.url.netloc
+    )
+    return f"{proto}://{host}".rstrip("/")
 
 
-def _preview(item: moctale.CatalogItem) -> dict[str, Any]:
+def _poster_url(base_url: str, content_type: str, content_id: str) -> str:
+    return f"{base_url}/poster/{content_type}/{quote(content_id, safe=':')}.png"
+
+
+def _preview(item: moctale.CatalogItem, base_url: str) -> dict[str, Any]:
     result = item.to_stremio()
     result["id"] = _slug_for_item(item)
-    result["poster"] = _poster_url(item.kind, result["id"])
+    result["poster"] = _poster_url(base_url, item.kind, result["id"])
     result["description"] = item.caption or f"More on Moctale: {item.detail_url}"
     return result
 
 
-def _previews(items: list[moctale.CatalogItem]) -> list[dict[str, Any]]:
+def _previews(items: list[moctale.CatalogItem], base_url: str) -> list[dict[str, Any]]:
     unique: dict[str, moctale.CatalogItem] = {}
     for item in items:
         unique.setdefault(item.slug, item)
     with ThreadPoolExecutor(max_workers=4) as pool:
-        return list(pool.map(_preview, unique.values()))
+        return list(pool.map(lambda item: _preview(item, base_url), unique.values()))
 
 
 def _meter_text(detail: moctale.ContentDetail) -> str:
@@ -400,11 +464,13 @@ def manifest() -> dict[str, Any]:
 def catalog(
     content_type: str,
     catalog_id: str,
+    request: Request,
     search: str | None = Query(default=None),
     skip: int = Query(default=0, ge=0),
     verdict: str | None = Query(default=None),
     genre: str | None = Query(default=None),
 ) -> dict[str, Any]:
+    base_url = _base_url(request)
     key = f"catalog:{catalog_id}:{content_type}:{search}:{skip}:{verdict}:{genre}"
     cached = short_cache.get(key)
     if cached is not None:
@@ -425,18 +491,18 @@ def catalog(
                 page_number += 1
         finally:
             session.close()
-        metas = _previews(items[skip : skip + 20])
+        metas = _previews(items[skip : skip + 20], base_url)
     elif catalog_id == "moctale_perfection":
         pairs = _filtered_items(content_type, "PERFECT", None)
-        metas = [_preview(item) for item, _ in pairs[skip : skip + 20]]
+        metas = [_preview(item, base_url) for item, _ in pairs[skip : skip + 20]]
     elif catalog_id in ("moctale_verdict", "moctale_verdict_series", "moctale_genre"):
         pairs = _filtered_items(content_type, verdict, genre)
-        metas = [_preview(item) for item, _ in pairs[skip : skip + 20]]
+        metas = [_preview(item, base_url) for item, _ in pairs[skip : skip + 20]]
     else:
         items = [
             item for row in _homepage_rows() for item in row.items if item.kind == content_type
         ]
-        metas = _previews(items)
+        metas = _previews(items, base_url)
 
     return {"metas": short_cache.set(key, metas)}
 
@@ -464,7 +530,7 @@ def poster(content_type: str, content_id: str) -> Response:
 
 
 @app.get("/meta/{content_type}/{content_id}.json")
-def meta(content_type: str, content_id: str) -> dict[str, Any]:
+def meta(content_type: str, content_id: str, request: Request) -> dict[str, Any]:
     session = moctale._new_session()
     try:
         if content_id.startswith(SLUG_PREFIX):
@@ -473,7 +539,7 @@ def meta(content_type: str, content_id: str) -> dict[str, Any]:
                 return {"meta": None}
             result = detail.to_stremio()
             result["id"] = content_id
-            result["poster"] = _poster_url(content_type, content_id)
+            result["poster"] = _poster_url(_base_url(request), content_type, content_id)
         else:
             meta_data = cinemeta_meta(content_id, content_type)
             result = dict(meta_data) if meta_data else {

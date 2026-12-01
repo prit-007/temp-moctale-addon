@@ -12,23 +12,43 @@ python3 -m uvicorn addon:app --host 127.0.0.1 --port 7000
 
 Manifest: `http://127.0.0.1:7000/manifest.json`
 
-In Stremio, use **Add Addon → Add URL** with that manifest URL. For other devices, deploy publicly over HTTPS and set `PUBLIC_URL` to the public origin so badge poster URLs are absolute.
+In Stremio, use **Add Addon → Add URL** with that manifest URL. Poster URLs are derived from the incoming request, so deployment behind HTTPS works without extra config; set `PUBLIC_URL` only if a proxy reports the wrong scheme or host.
 
 ## Configuration
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `PUBLIC_URL` | `http://127.0.0.1:7000` | Origin used in generated poster URLs |
+| `PUBLIC_URL` | derived from each request | Optional override for generated poster URLs |
 | `CACHE_PATH` | `~/.local/state/moctale-stremio-addon/cache.sqlite3` | SQLite cache file |
+| `LOG_LEVEL` | `INFO` | Per-request log verbosity (`DEBUG`, `INFO`, `WARNING`) |
+| `PORT` | `7000` | Bind port used by the Docker entrypoint |
 
 ## Docker
 
 ```bash
 docker build -t moctale-stremio .
-docker run -p 7000:7000 -e PUBLIC_URL=https://your-host moctale-stremio
+docker run -p 7000:7000 -v moctale-cache:/app/data moctale-stremio
 ```
 
-Mount a volume at `/app/data` to keep the cache between container restarts.
+Mount a volume at `/app/data` to keep the cache between container restarts. In Docker the server listens on `${PORT:-7000}`.
+
+## Deploy on Render
+
+The repo includes `render.yaml`:
+
+1. In Render, choose **New → Blueprint** and connect this repository.
+2. Apply the blueprint. It creates a Docker web service on the Starter plan with a 1 GB disk at `/app/data` and health check `/health`.
+3. After the first deploy, the manifest URL is `https://<service-name>.onrender.com/manifest.json`.
+
+The Starter plan avoids free-tier spin-down, which matters because the Stremio catalog's status checker polls the manifest regularly. To stay on the free plan, remove the `disk` block and set `plan: free` in `render.yaml`; the SQLite cache will then reset on each deploy/restart.
+
+## Logs
+
+Every request logs a start and end line with a correlation ID, method, path, query, client IP, status and duration. Errors log a traceback. Set `LOG_LEVEL=DEBUG` for more detail, and include the `x-request-id` response header when reporting an issue.
+
+```text
+2026-12-01 14:22:03,101 INFO moctale.addon request.end id=8f2c1a3b9d4e method=GET path=/catalog/movie/moctale_trending.json status=200 duration_ms=412
+```
 
 ## Endpoints
 
