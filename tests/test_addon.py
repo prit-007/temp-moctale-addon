@@ -225,11 +225,15 @@ def test_stream_includes_meter_breakdown_and_vibe(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(addon, "_resolve_slug", lambda content_type, content_id, session: "test-title-2020")
     monkeypatch.setattr(addon, "_detail", lambda slug, session: detail)
 
-    description = client.get("/stream/movie/tt1234567.json").json()["streams"][0]["description"]
-    assert "Go For It: 100% ██████████ 1,234 · #00D391" in description
-    assert "Vibe" in description
-    assert "Action: 30% ███░░░░░░░ · #BD0010" in description
-    assert "Tags: War · Post-Apocalyptic · Revenge" in description
+    streams = client.get("/stream/movie/tt1234567.json").json()["streams"]
+    meter = streams[0]["description"]
+    vibe = streams[1]
+    assert "🟩 Go For It: 100% ██████████ 1,234" in meter
+    assert "#" not in meter
+    assert vibe["name"] == "Moctale Vibe"
+    assert "🟥 Action: 30% ███░░░░░░░" in vibe["description"]
+    assert "🟦 Sci-Fi: 30% ███░░░░░░░" in vibe["description"]
+    assert "Tags: War · Post-Apocalyptic · Revenge" in vibe["description"]
 
 
 def test_stream_shows_interest_for_unreleased_title(monkeypatch: pytest.MonkeyPatch) -> None:

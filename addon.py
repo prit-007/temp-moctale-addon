@@ -33,12 +33,23 @@ SLUG_PREFIX = "moctale:"
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 USER_AGENT = "Mozilla/5.0 (compatible; MoctaleStremioAddon/1.0)"
 FOUNDERS = {"bnftv", "pjexplained", "comicverse"}
-VERDICT_COLORS = {
-    "PERFECT": "#B048FF",
-    "POSITIVE": "#00D391",
-    "NEUTRAL": "#F0B946",
-    "NEGATIVE": "#EB5A5F",
+VERDICT_SWATCHES = {
+    "PERFECT": "🟪",
+    "POSITIVE": "🟩",
+    "NEUTRAL": "🟨",
+    "NEGATIVE": "🟥",
 }
+COLOR_SWATCHES = (
+    ((0, 0, 0), "⬛"),
+    ((255, 255, 255), "⬜"),
+    ((220, 30, 40), "🟥"),
+    ((255, 140, 0), "🟧"),
+    ((255, 215, 0), "🟨"),
+    ((40, 180, 80), "🟩"),
+    ((30, 100, 220), "🟦"),
+    ((150, 70, 200), "🟪"),
+    ((120, 75, 45), "🟫"),
+)
 VERDICTS = {
     "perfection": "PERFECT",
     "perfect": "PERFECT",
@@ -408,6 +419,22 @@ def _bar(percentage: float, width: int = 10) -> str:
     return "█" * filled + "░" * (width - filled)
 
 
+def _color_swatch(color: str | None) -> str:
+    if not color:
+        return "⬜"
+    value = color.lstrip("#")
+    if len(value) != 6:
+        return "⬜"
+    try:
+        rgb = tuple(int(value[index : index + 2], 16) for index in (0, 2, 4))
+    except ValueError:
+        return "⬜"
+    return min(
+        COLOR_SWATCHES,
+        key=lambda entry: sum((left - right) ** 2 for left, right in zip(rgb, entry[0])),
+    )[1]
+
+
 def _meter_breakdown(detail: moctale.ContentDetail) -> str:
     lines = []
     for verdict in ("PERFECT", "POSITIVE", "NEUTRAL", "NEGATIVE"):
@@ -416,10 +443,10 @@ def _meter_breakdown(detail: moctale.ContentDetail) -> str:
         if not count and not percentage:
             continue
         label = moctale.VERDICT_LABELS.get(verdict, verdict.title())
-        color = VERDICT_COLORS.get(verdict, "")
+        swatch = VERDICT_SWATCHES.get(verdict, "⬜")
         lines.append(
-            f"{label}: {_percent_text(percentage)}% {_bar(percentage)} "
-            f"{count:,} · {color}"
+            f"{swatch} {label}: {_percent_text(percentage)}% "
+            f"{_bar(percentage)} {count:,}"
         )
     return "\n".join(lines)
 
@@ -429,10 +456,10 @@ def _vibe_text(detail: moctale.ContentDetail) -> str:
     for share in detail.genre_shares:
         if not share.percentage:
             continue
-        color = f" · {share.color.upper()}" if share.color else ""
+        swatch = _color_swatch(share.color)
         lines.append(
-            f"{share.name}: {_percent_text(share.percentage)}% "
-            f"{_bar(share.percentage)}{color}"
+            f"{swatch} {share.name}: {_percent_text(share.percentage)}% "
+            f"{_bar(share.percentage)}"
         )
     if detail.categories:
         lines.append("Tags: " + " · ".join(detail.categories[:8]))
@@ -445,9 +472,6 @@ def _status_text(detail: moctale.ContentDetail) -> str:
         breakdown = _meter_breakdown(detail)
         if breakdown:
             parts.append(breakdown)
-    vibe = _vibe_text(detail)
-    if vibe:
-        parts.extend(("Vibe", vibe))
     return "\n".join(parts)
 
 
@@ -717,8 +741,12 @@ def meta(content_type: str, content_id: str, request: Request) -> dict[str, Any]
             if not detail:
                 return {"meta": result}
             result["background"] = result.get("background") or detail.banner_url
+            description_parts = [result.get("description"), _status_text(detail)]
+            vibe = _vibe_text(detail)
+            if vibe:
+                description_parts.extend(("Vibe", vibe))
             result["description"] = "\n\n".join(
-                part for part in (result.get("description"), _status_text(detail)) if part
+                part for part in description_parts if part
             )
         result["links"] = list(result.get("links") or []) + [
             {
@@ -756,6 +784,15 @@ def stream(content_type: str, content_id: str) -> dict[str, Any]:
                 "externalUrl": detail.detail_url,
             }
         ]
+        vibe = _vibe_text(detail)
+        if vibe:
+            streams.append(
+                {
+                    "name": "Moctale Vibe",
+                    "description": vibe,
+                    "externalUrl": detail.detail_url,
+                }
+            )
         streams.extend(_review_streams(detail))
         count = len(detail.reviews)
         if count:
