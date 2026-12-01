@@ -84,7 +84,7 @@ def make_detail(
 def test_manifest_exposes_catalogs_and_resources() -> None:
     manifest = client.get("/manifest.json").json()
     assert manifest["id"] == "org.moctale.stremio"
-    assert manifest["version"] == "1.2.0"
+    assert manifest["version"] == "1.2.1"
     assert "Unofficial" in manifest["description"]
     assert manifest["logo"].endswith("/logo.png")
     assert manifest["background"].endswith("/background.png")

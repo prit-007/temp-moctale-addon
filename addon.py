@@ -560,7 +560,7 @@ def _filtered_items(
 
 MANIFEST: dict[str, Any] = {
     "id": "org.moctale.stremio",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "name": "Moctale",
     "description": (
         "Unofficial Stremio add-on for Moctale, a community movie and series rating site. "
