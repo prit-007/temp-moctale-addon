@@ -85,7 +85,8 @@ Moctale is a hand-built catalog, so most IMDb titles are absent. The reverse loo
 ## Caching and rate limits
 
 - The Moctale Meter uses the page's JSON-LD `aggregateRating` when available and falls back to the verdict-count formula.
-- The stream resource returns separate Meter (or Interest), Top Review and Reviews cards; unreleased titles do not add an empty Reviews card.
+- The Meter card also shows the full verdict split as text bars with Moctale's verdict colours, plus the genre vibe chart (`genre_list` percentages) and category tags. Colours are shown as hex because Stremio stream cards cannot render custom coloured UI.
+- The stream resource returns separate Meter (or Interest), founder review, most liked/most commented review and Reviews count cards; unreleased titles do not add an empty Reviews card.
 - Both resolvers and all catalog/detail/poster results are stored in SQLite with TTLs (7 days for ID mappings, 1 hour for catalogs, details and posters; 6 hours for negative Moctale lookups).
 - Expired entries are served once while a background thread refreshes them (stale-while-revalidate), so cold content never blocks a response.
 - Token-bucket limiters cap Moctale requests at 4/s and lookup requests at 8/s, with bounded worker pools and retries/backoff.

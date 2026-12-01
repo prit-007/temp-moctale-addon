@@ -36,6 +36,9 @@ def make_detail(
     is_released: bool = True,
     interest_count: int = 0,
     release_date: str | None = None,
+    reviews: tuple[moctale.ReviewSnippet, ...] | None = None,
+    genre_shares: tuple[moctale.GenreShare, ...] = (),
+    categories: tuple[str, ...] = (),
 ) -> moctale.ContentDetail:
     meter = moctale.MeterData(
         score=score,
@@ -50,7 +53,12 @@ def make_detail(
         text="Great film",
         verdict="POSITIVE",
         verdict_label="Go For It",
+        like_count=5,
+        comment_count=1,
+        review_id="review-1",
     )
+    if reviews is None:
+        reviews = (review,) if is_released else ()
     return moctale.ContentDetail(
         title="Test Title",
         slug=slug,
@@ -64,7 +72,9 @@ def make_detail(
         genres=("Drama",),
         imdb_id="tt1234567",
         meter=meter,
-        reviews=(review,) if is_released else (),
+        genre_shares=genre_shares,
+        categories=categories,
+        reviews=reviews,
         is_released=is_released,
         interest_count=interest_count,
         release_date=release_date,
@@ -132,6 +142,94 @@ def test_stream_returns_moctale_external_url(monkeypatch: pytest.MonkeyPatch) ->
     assert all(stream["externalUrl"] == "https://www.moctale.in/content/test-title-2020" for stream in streams)
     assert "88% Go For It" in streams[0]["description"]
     assert "Great film" in streams[1]["description"]
+
+
+def test_stream_prioritizes_founders_and_popular_reviews(monkeypatch: pytest.MonkeyPatch) -> None:
+    reviews = (
+        moctale.ReviewSnippet(
+            author="someone",
+            text="Most liked",
+            verdict="POSITIVE",
+            verdict_label="Go For It",
+            like_count=100,
+            comment_count=2,
+            review_id="r1",
+        ),
+        moctale.ReviewSnippet(
+            author="reader",
+            text="Most commented",
+            verdict="POSITIVE",
+            verdict_label="Go For It",
+            like_count=5,
+            comment_count=50,
+            review_id="r2",
+        ),
+        moctale.ReviewSnippet(
+            author="comicverse",
+            text="Founder comic",
+            verdict="POSITIVE",
+            verdict_label="Go For It",
+            like_count=9,
+            comment_count=3,
+            review_id="r3",
+        ),
+        moctale.ReviewSnippet(
+            author="pjexplained",
+            text="Founder pj",
+            verdict="POSITIVE",
+            verdict_label="Go For It",
+            like_count=4,
+            comment_count=1,
+            review_id="r4",
+        ),
+        moctale.ReviewSnippet(
+            author="bnftv",
+            text="Founder bn",
+            verdict="POSITIVE",
+            verdict_label="Go For It",
+            like_count=7,
+            comment_count=4,
+            review_id="r5",
+        ),
+    )
+    monkeypatch.setattr(addon, "_resolve_slug", lambda content_type, content_id, session: "test-title-2020")
+    monkeypatch.setattr(addon, "_detail", lambda slug, session: make_detail(slug, reviews=reviews))
+
+    streams = client.get("/stream/movie/tt1234567.json").json()["streams"]
+    names = [stream["name"] for stream in streams]
+    assert names == [
+        "Moctale Meter",
+        "Founder Review · bnftv",
+        "Founder Review · pjexplained",
+        "Founder Review · comicverse",
+        "Most Liked Review",
+        "Most Commented Review",
+        "Moctale Reviews",
+    ]
+    assert "100 likes" in streams[4]["description"]
+    assert "50 comments" in streams[5]["description"]
+    assert "Read 5 community reviews" in streams[6]["description"]
+
+
+def test_stream_includes_meter_breakdown_and_vibe(monkeypatch: pytest.MonkeyPatch) -> None:
+    detail = make_detail(
+        reviews=(),
+        genre_shares=(
+            moctale.GenreShare(name="Action", color="#bd0010", percentage=30),
+            moctale.GenreShare(name="Sci-Fi", color="#00b1b8", percentage=30),
+            moctale.GenreShare(name="Drama", color="#7a503e", percentage=20),
+            moctale.GenreShare(name="Thriller", color="#0041a8", percentage=20),
+        ),
+        categories=("War", "Post-Apocalyptic", "Revenge"),
+    )
+    monkeypatch.setattr(addon, "_resolve_slug", lambda content_type, content_id, session: "test-title-2020")
+    monkeypatch.setattr(addon, "_detail", lambda slug, session: detail)
+
+    description = client.get("/stream/movie/tt1234567.json").json()["streams"][0]["description"]
+    assert "Go For It: 100% ██████████ 1,234 · #00D391" in description
+    assert "Vibe" in description
+    assert "Action: 30% ███░░░░░░░ · #BD0010" in description
+    assert "Tags: War · Post-Apocalyptic · Revenge" in description
 
 
 def test_stream_shows_interest_for_unreleased_title(monkeypatch: pytest.MonkeyPatch) -> None:

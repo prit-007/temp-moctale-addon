@@ -95,6 +95,7 @@ class ReviewSnippet:
     verdict_label: str | None = None
     created_at: str | None = None
     like_count: int | None = None
+    comment_count: int | None = None
     review_id: str | None = None
 
 
@@ -108,6 +109,15 @@ class MeterData:
     verdict_label: str | None
     counts: dict[str, int]
     percentages: dict[str, float]
+
+
+@dataclass(frozen=True)
+class GenreShare:
+    """A genre's share of a title's vibe, including Moctale's colour."""
+
+    name: str
+    color: str | None = None
+    percentage: float = 0
 
 
 @dataclass
@@ -126,6 +136,8 @@ class ContentDetail:
     genres: tuple[str, ...]
     imdb_id: str | None
     meter: MeterData
+    genre_shares: tuple[GenreShare, ...] = field(default_factory=tuple)
+    categories: tuple[str, ...] = field(default_factory=tuple)
     reviews: tuple[ReviewSnippet, ...] = field(default_factory=tuple)
     raw: dict[str, Any] = field(default_factory=dict)
     is_released: bool = True
@@ -296,6 +308,7 @@ def _normalize_review(raw: dict[str, Any]) -> ReviewSnippet:
         verdict_label=VERDICT_LABELS.get(verdict) if verdict else None,
         created_at=raw.get("created_at"),
         like_count=raw.get("like_count"),
+        comment_count=raw.get("comment_count"),
         review_id=raw.get("id"),
     )
 
@@ -424,6 +437,20 @@ def fetch_content_detail(
                 str(genre.get("name") or "")
                 for genre in payload.get("genre_list", [])
                 if isinstance(genre, dict) and genre.get("name")
+            ),
+            genre_shares=tuple(
+                GenreShare(
+                    name=str(genre.get("name") or ""),
+                    color=str(genre["color"]) if genre.get("color") else None,
+                    percentage=float(genre.get("percentage") or 0),
+                )
+                for genre in payload.get("genre_list", [])
+                if isinstance(genre, dict) and genre.get("name")
+            ),
+            categories=tuple(
+                str(category.get("name") or "")
+                for category in payload.get("category_list", [])
+                if isinstance(category, dict) and category.get("name")
             ),
             imdb_id=_extract_imdb_id(payload),
             meter=_meter(payload),

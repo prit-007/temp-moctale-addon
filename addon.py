@@ -32,6 +32,13 @@ IMDB_SUGGEST = "https://v2.sg.media-imdb.com/suggestion"
 SLUG_PREFIX = "moctale:"
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 USER_AGENT = "Mozilla/5.0 (compatible; MoctaleStremioAddon/1.0)"
+FOUNDERS = {"bnftv", "pjexplained", "comicverse"}
+VERDICT_COLORS = {
+    "PERFECT": "#B048FF",
+    "POSITIVE": "#00D391",
+    "NEUTRAL": "#F0B946",
+    "NEGATIVE": "#EB5A5F",
+}
 VERDICTS = {
     "perfection": "PERFECT",
     "perfect": "PERFECT",
@@ -261,7 +268,7 @@ def _episode_label(content_type: str, content_id: str) -> str | None:
 
 
 def _detail(slug: str, session: Any) -> moctale.ContentDetail | None:
-    key = f"detail:v2:{slug}"
+    key = f"detail:v3:{slug}"
     cached = short_cache.get(key)
     if cached is not None:
         return cached
@@ -392,8 +399,106 @@ def _interest_text(detail: moctale.ContentDetail) -> str:
     return f"Moctale Interest: {count}" + (f" · Releases {released}" if released else "")
 
 
+def _percent_text(value: float) -> str:
+    return f"{value:.2f}".rstrip("0").rstrip(".")
+
+
+def _bar(percentage: float, width: int = 10) -> str:
+    filled = max(0, min(width, round(percentage / 100 * width)))
+    return "█" * filled + "░" * (width - filled)
+
+
+def _meter_breakdown(detail: moctale.ContentDetail) -> str:
+    lines = []
+    for verdict in ("PERFECT", "POSITIVE", "NEUTRAL", "NEGATIVE"):
+        count = detail.meter.counts.get(verdict, 0)
+        percentage = detail.meter.percentages.get(verdict, 0)
+        if not count and not percentage:
+            continue
+        label = moctale.VERDICT_LABELS.get(verdict, verdict.title())
+        color = VERDICT_COLORS.get(verdict, "")
+        lines.append(
+            f"{label}: {_percent_text(percentage)}% {_bar(percentage)} "
+            f"{count:,} · {color}"
+        )
+    return "\n".join(lines)
+
+
+def _vibe_text(detail: moctale.ContentDetail) -> str:
+    lines = []
+    for share in detail.genre_shares:
+        if not share.percentage:
+            continue
+        color = f" · {share.color.upper()}" if share.color else ""
+        lines.append(
+            f"{share.name}: {_percent_text(share.percentage)}% "
+            f"{_bar(share.percentage)}{color}"
+        )
+    if detail.categories:
+        lines.append("Tags: " + " · ".join(detail.categories[:8]))
+    return "\n".join(lines)
+
+
 def _status_text(detail: moctale.ContentDetail) -> str:
-    return _meter_text(detail) if detail.is_released else _interest_text(detail)
+    parts = [_meter_text(detail) if detail.is_released else _interest_text(detail)]
+    if detail.is_released:
+        breakdown = _meter_breakdown(detail)
+        if breakdown:
+            parts.append(breakdown)
+    vibe = _vibe_text(detail)
+    if vibe:
+        parts.extend(("Vibe", vibe))
+    return "\n".join(parts)
+
+
+def _review_stream(review: moctale.ReviewSnippet, name: str, detail_url: str) -> dict[str, Any]:
+    snippet = " ".join(review.text.split())
+    lines = [f'"{snippet[:220]}" — {review.author}']
+    if review.verdict_label:
+        lines.append(review.verdict_label)
+    metrics = []
+    if review.like_count:
+        metrics.append(f"{review.like_count:,} likes")
+    if review.comment_count:
+        metrics.append(f"{review.comment_count:,} comments")
+    if metrics:
+        lines.append(" · ".join(metrics))
+    return {
+        "name": name,
+        "description": "\n".join(lines),
+        "externalUrl": detail_url,
+    }
+
+
+def _review_streams(detail: moctale.ContentDetail) -> list[dict[str, Any]]:
+    reviews = [review for review in detail.reviews if review.text]
+    if not reviews:
+        return []
+    streams: list[dict[str, Any]] = []
+    seen: set[Any] = set()
+
+    def add(review: moctale.ReviewSnippet, name: str) -> None:
+        key = review.review_id or (review.author, review.text)
+        if key in seen:
+            return
+        seen.add(key)
+        streams.append(_review_stream(review, name, detail.detail_url))
+
+    for founder in ("bnftv", "pjexplained", "comicverse"):
+        candidates = [review for review in reviews if review.author.lower() == founder]
+        if candidates:
+            add(
+                max(candidates, key=lambda review: review.like_count or 0),
+                f"Founder Review · {candidates[0].author}",
+            )
+
+    liked = max(reviews, key=lambda review: review.like_count or 0)
+    add(liked, "Most Liked Review" if (liked.like_count or 0) > 0 else "Top Review")
+
+    commented = max(reviews, key=lambda review: review.comment_count or 0)
+    if (commented.comment_count or 0) > 0:
+        add(commented, "Most Commented Review")
+    return streams
 
 
 def _filtered_items(
@@ -651,16 +756,7 @@ def stream(content_type: str, content_id: str) -> dict[str, Any]:
                 "externalUrl": detail.detail_url,
             }
         ]
-        review = next((item for item in detail.reviews if item.text), None)
-        if review:
-            snippet = " ".join(review.text.split())
-            streams.append(
-                {
-                    "name": "Moctale Review",
-                    "description": f'"{snippet[:200]}" — {review.author}\n{review.verdict_label or ""}',
-                    "externalUrl": detail.detail_url,
-                }
-            )
+        streams.extend(_review_streams(detail))
         count = len(detail.reviews)
         if count:
             streams.append(
