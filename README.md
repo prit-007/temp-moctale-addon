@@ -1,6 +1,6 @@
 # Moctale Stremio Add-on
 
-Serves Moctale catalogs, meter-badged posters, enriched metadata and a one-click "Moctale Info" stream link to Stremio.
+Serves Moctale catalogs, Stremio-compatible artwork, enriched metadata and Moctale Meter, interest and review cards to Stremio.
 
 ## Run locally
 
@@ -12,7 +12,7 @@ python3 -m uvicorn addon:app --host 127.0.0.1 --port 7000
 
 Manifest: `http://127.0.0.1:7000/manifest.json`
 
-In Stremio, use **Add Addon → Add URL** with that manifest URL. Poster URLs are derived from the incoming request, so deployment behind HTTPS works without extra config; set `PUBLIC_URL` only if a proxy reports the wrong scheme or host.
+In Stremio, use **Add Addon → Add URL** with that manifest URL. Catalogs use the same Metahub artwork as Cinemeta for matched IMDb titles and Moctale artwork for custom IDs, so posters load without the add-on generating images. Unreleased titles show an interest count instead of the Moctale Meter, and series episodes show the series-level meter or interest on every episode. Set `PUBLIC_URL` only if a proxy reports the wrong scheme or host.
 
 ## Configuration
 
@@ -62,7 +62,7 @@ Every request logs a start and end line with a correlation ID, method, path, que
 | `GET /catalog/{type}/moctale_verdict.json?verdict=Perfection&skip=0` | Filter by Moctale verdict |
 | `GET /catalog/movie/moctale_genre.json?genre=Drama&skip=0` | Filter by genre |
 | `GET /catalog/movie/moctale_search.json?search=<query>&skip=0` | Paginated search (20 per page) |
-| `GET /poster/{type}/{id}.png` | Original poster with Moctale Meter badge |
+| `GET /poster/{type}/{id}.png` | Optional poster with Moctale badge (catalogs use Stremio/Metahub artwork instead) |
 | `GET /meta/{movie|series}/{tt...}.json` | Cinemeta metadata plus Moctale Meter and review link |
 | `GET /meta/{movie|series}/moctale:<slug>.json` | Metadata for titles without an IMDb match |
 | `GET /stream/{movie|series}/{tt...}.json` | Moctale Info stream with `externalUrl` to the review page |
@@ -75,7 +75,8 @@ Moctale does not expose IMDb IDs. Catalog items are matched against IMDb's publi
 
 Stremio does not merge detail-page metadata from multiple add-ons: it asks the add-ons that handle the item's ID and uses the first response (normally Cinemeta for `tt` IDs). Better Metadata has the same limitation, which is why it exposes its extra information as cards in the **Streams** section rather than replacing the detail page. This add-on does the same:
 
-- For a matched IMDb title, the item uses its `tt` ID, so the normal Stremio detail page and other stream add-ons (Torrentio, etc.) keep working. The Moctale Meter, top review and review-count cards appear under **Streams**.
+- For a matched IMDb title, the item uses its `tt` ID, so the normal Stremio detail page and other stream add-ons (Torrentio, etc.) keep working. The Moctale Meter (or interest count for unreleased titles), top review and review-count cards appear under **Streams**.
+- For a series episode (`tt...:season:episode`), the add-on strips the episode suffix and shows the series-level meter or interest on every episode, labelled with the season and episode.
 - For a title with no confident IMDb match, the item uses the custom ID `moctale:<slug>`. Stremio then uses this add-on's `meta` response, so the detail page shows Moctale artwork, synopsis, cast, genres and the review link. Other stream add-ons cannot resolve `moctale:` IDs, so those items only have Moctale links.
 - To make this add-on's `meta` response win for `tt` IDs instead of Cinemeta, it has to be moved above Cinemeta in Stremio's installed add-ons. That is not recommended: Stremio expects Cinemeta to be first, and other features break when it is moved.
 
@@ -84,7 +85,7 @@ Moctale is a hand-built catalog, so most IMDb titles are absent. The reverse loo
 ## Caching and rate limits
 
 - The Moctale Meter uses the page's JSON-LD `aggregateRating` when available and falls back to the verdict-count formula.
-- The stream resource returns separate Meter, Top Review and Reviews cards.
+- The stream resource returns separate Meter (or Interest), Top Review and Reviews cards; unreleased titles do not add an empty Reviews card.
 - Both resolvers and all catalog/detail/poster results are stored in SQLite with TTLs (7 days for ID mappings, 1 hour for catalogs, details and posters; 6 hours for negative Moctale lookups).
 - Expired entries are served once while a background thread refreshes them (stale-while-revalidate), so cold content never blocks a response.
 - Token-bucket limiters cap Moctale requests at 4/s and lookup requests at 8/s, with bounded worker pools and retries/backoff.

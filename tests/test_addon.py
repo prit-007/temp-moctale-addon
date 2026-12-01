@@ -29,7 +29,14 @@ def make_item(title: str, slug: str, year: int = 2020) -> moctale.CatalogItem:
     )
 
 
-def make_detail(slug: str = "test-title-2020", score: int = 88) -> moctale.ContentDetail:
+def make_detail(
+    slug: str = "test-title-2020",
+    score: int = 88,
+    *,
+    is_released: bool = True,
+    interest_count: int = 0,
+    release_date: str | None = None,
+) -> moctale.ContentDetail:
     meter = moctale.MeterData(
         score=score,
         vote_count=1234,
@@ -57,7 +64,10 @@ def make_detail(slug: str = "test-title-2020", score: int = 88) -> moctale.Conte
         genres=("Drama",),
         imdb_id="tt1234567",
         meter=meter,
-        reviews=(review,),
+        reviews=(review,) if is_released else (),
+        is_released=is_released,
+        interest_count=interest_count,
+        release_date=release_date,
     )
 
 
@@ -106,10 +116,11 @@ def test_search_catalog_honors_skip(monkeypatch: pytest.MonkeyPatch) -> None:
     ]
     monkeypatch.setattr(addon, "_search_page", lambda query, number, session: pages[number - 1])
     monkeypatch.setattr(addon, "_slug_for_item", lambda item: f"tt{item.slug}")
+    monkeypatch.setattr(addon, "cinemeta_meta", lambda imdb_id, content_type: None)
 
     metas = client.get("/catalog/movie/moctale_search.json", params={"search": "test", "skip": 1}).json()["metas"]
     assert [meta["name"] for meta in metas] == ["B", "C", "D"]
-    assert metas[0]["poster"].endswith("/poster/movie/ttb.png")
+    assert metas[0]["poster"] == "https://images.metahub.space/poster/small/ttb/img"
 
 
 def test_stream_returns_moctale_external_url(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -121,6 +132,51 @@ def test_stream_returns_moctale_external_url(monkeypatch: pytest.MonkeyPatch) ->
     assert all(stream["externalUrl"] == "https://www.moctale.in/content/test-title-2020" for stream in streams)
     assert "88% Go For It" in streams[0]["description"]
     assert "Great film" in streams[1]["description"]
+
+
+def test_stream_shows_interest_for_unreleased_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(addon, "_resolve_slug", lambda content_type, content_id, session: "dune-part-three-2026")
+    monkeypatch.setattr(
+        addon,
+        "_detail",
+        lambda slug, session: make_detail(
+            slug,
+            score=0,
+            is_released=False,
+            interest_count=18346,
+            release_date="2026-12-16",
+        ),
+    )
+
+    streams = client.get("/stream/movie/tt31378509.json").json()["streams"]
+    assert len(streams) == 1
+    assert streams[0]["name"] == "Moctale Interest"
+    assert "18,346 interested" in streams[0]["description"]
+    assert "Releases Dec 16, 2026" in streams[0]["description"]
+    assert "Moctale Meter" not in streams[0]["description"]
+
+
+def test_series_episode_uses_series_meter(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(addon, "_resolve_slug", lambda content_type, content_id, session: "dexter-2006")
+    monkeypatch.setattr(addon, "_detail", lambda slug, session: make_detail(slug))
+
+    streams = client.get("/stream/series/tt0773262:1:1.json").json()["streams"]
+    assert len(streams) == 3
+    assert streams[0]["name"] == "Moctale Series Meter"
+    assert "Test Title · Season 1 · Episode 1" in streams[0]["description"]
+    assert "88% Go For It" in streams[0]["description"]
+
+
+def test_resolve_slug_uses_base_imdb_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def fake_slug_for_imdb(imdb_id: str, content_type: str, session: object) -> str:
+        calls.append((imdb_id, content_type))
+        return "dexter-2006"
+
+    monkeypatch.setattr(addon, "_slug_for_imdb", fake_slug_for_imdb)
+    assert addon._resolve_slug("series", "tt0773262:1:1", None) == "dexter-2006"
+    assert calls == [("tt0773262", "series")]
 
 
 def test_stream_empty_for_title_not_on_moctale(monkeypatch: pytest.MonkeyPatch) -> None:

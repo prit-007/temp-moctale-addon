@@ -16,6 +16,7 @@ COLORS: dict[str, tuple[int, int, int]] = {
     "NEUTRAL": (240, 185, 70),
     "NEGATIVE": (235, 90, 95),
 }
+INTEREST_COLOR = (80, 160, 255)
 
 
 def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -36,6 +37,14 @@ def _load_image(url: str | None) -> Image.Image:
     return Image.new("RGBA", (300, 450), (20, 20, 28, 255))
 
 
+def _compact(value: int) -> str:
+    if value >= 1_000_000:
+        return f"{value / 1_000_000:.1f}M".replace(".0M", "M")
+    if value >= 1_000:
+        return f"{value / 1_000:.1f}K".replace(".0K", "K")
+    return str(value)
+
+
 def badge_poster(detail: moctale.ContentDetail) -> bytes:
     image = _load_image(detail.poster_url).convert("RGBA")
     width, height = image.size
@@ -43,14 +52,20 @@ def badge_poster(detail: moctale.ContentDetail) -> bytes:
     overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
     draw.rectangle([0, height - strip, width, height], fill=(8, 8, 12, 220))
-    color = COLORS.get(detail.meter.verdict or "", (140, 140, 160))
+    if detail.is_released:
+        color = COLORS.get(detail.meter.verdict or "", (140, 140, 160))
+        label = f"{detail.meter.score}% {detail.meter.verdict_label or 'Moctale'}"
+        label_size = int(width * 0.075)
+    else:
+        color = INTEREST_COLOR
+        label = f"{_compact(detail.interest_count)} Interested" if detail.interest_count else "Upcoming"
+        label_size = int(width * 0.065)
     draw.rectangle([0, height - strip, width, height - strip + 6], fill=color + (255,))
 
-    label = f"{detail.meter.score}% {detail.meter.verdict_label or 'Moctale'}"
     draw.text(
         (14, height - strip // 2),
         label,
-        font=_font(max(13, int(width * 0.075))),
+        font=_font(max(13, label_size)),
         anchor="lm",
         fill=(255, 255, 255, 255),
     )

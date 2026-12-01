@@ -9,6 +9,7 @@ import re
 import time
 import unicodedata
 import uuid
+from datetime import date
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from difflib import SequenceMatcher
@@ -26,6 +27,7 @@ from cache_store import PersistentCache, RateLimiter
 from poster import badge_poster
 
 CINEMETA = "https://v3-cinemeta.strem.io"
+METAHUB_POSTER = "https://images.metahub.space/poster/small"
 IMDB_SUGGEST = "https://v2.sg.media-imdb.com/suggestion"
 SLUG_PREFIX = "moctale:"
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
@@ -243,12 +245,23 @@ def _slug_for_imdb(imdb_id: str, content_type: str, session: Any) -> str | None:
 
 def _resolve_slug(content_type: str, content_id: str, session: Any) -> str | None:
     if content_id.startswith(SLUG_PREFIX):
-        return content_id[len(SLUG_PREFIX):]
-    return _slug_for_imdb(content_id, content_type, session)
+        return content_id[len(SLUG_PREFIX):].split(":", 1)[0]
+    base_id = content_id.split(":", 1)[0]
+    return _slug_for_imdb(base_id, content_type, session)
+
+
+def _episode_label(content_type: str, content_id: str) -> str | None:
+    if content_type != "series" or ":" not in content_id:
+        return None
+    parts = content_id.split(":")
+    if len(parts) < 3:
+        return None
+    season, episode = parts[1], parts[2]
+    return f"Season {season} · Episode {episode}"
 
 
 def _detail(slug: str, session: Any) -> moctale.ContentDetail | None:
-    key = f"detail:{slug}"
+    key = f"detail:v2:{slug}"
     cached = short_cache.get(key)
     if cached is not None:
         return cached
@@ -325,10 +338,19 @@ def _poster_url(base_url: str, content_type: str, content_id: str) -> str:
     return f"{base_url}/poster/{content_type}/{quote(content_id, safe='')}.png"
 
 
+def _catalog_poster(item: moctale.CatalogItem, content_id: str, base_url: str) -> str:
+    if content_id.startswith("tt"):
+        meta_data = cinemeta_meta(content_id, item.kind)
+        if meta_data and meta_data.get("poster"):
+            return str(meta_data["poster"])
+        return f"{METAHUB_POSTER}/{content_id}/img"
+    return item.poster_url or _poster_url(base_url, item.kind, content_id)
+
+
 def _preview(item: moctale.CatalogItem, base_url: str) -> dict[str, Any]:
     result = item.to_stremio()
     result["id"] = _slug_for_item(item)
-    result["poster"] = _poster_url(base_url, item.kind, result["id"])
+    result["poster"] = _catalog_poster(item, result["id"], base_url)
     result["description"] = item.caption or f"More on Moctale: {item.detail_url}"
     return result
 
@@ -345,6 +367,33 @@ def _meter_text(detail: moctale.ContentDetail) -> str:
     meter = detail.meter
     label = meter.verdict_label or "Unrated"
     return f"Moctale Meter: {meter.score}% {label} ({meter.vote_count:,} votes)"
+
+
+def compact_count(value: int) -> str:
+    if value >= 1_000_000:
+        return f"{value / 1_000_000:.1f}M".replace(".0M", "M")
+    if value >= 1_000:
+        return f"{value / 1_000:.1f}K".replace(".0K", "K")
+    return str(value)
+
+
+def pretty_date(value: str | None) -> str | None:
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value[:10]).strftime("%b %d, %Y")
+    except ValueError:
+        return value
+
+
+def _interest_text(detail: moctale.ContentDetail) -> str:
+    count = f"{detail.interest_count:,} interested" if detail.interest_count else "Upcoming"
+    released = pretty_date(detail.release_date)
+    return f"Moctale Interest: {count}" + (f" · Releases {released}" if released else "")
+
+
+def _status_text(detail: moctale.ContentDetail) -> str:
+    return _meter_text(detail) if detail.is_released else _interest_text(detail)
 
 
 def _filtered_items(
@@ -519,7 +568,10 @@ def poster(content_type: str, content_id: str) -> Response:
         detail = _detail(slug, session) if slug else None
         if not detail:
             return Response(status_code=404)
-        key = f"poster:{slug}:{detail.meter.score}:{detail.meter.vote_count}"
+        key = (
+            f"poster:{slug}:{detail.is_released}:{detail.meter.score}:"
+            f"{detail.meter.vote_count}:{detail.interest_count}"
+        )
         data = short_cache.get(key)
         if data is None:
             data = badge_poster(detail)
@@ -543,7 +595,9 @@ def meta(content_type: str, content_id: str, request: Request) -> dict[str, Any]
                 return {"meta": None}
             result = detail.to_stremio()
             result["id"] = content_id
-            result["poster"] = _poster_url(_base_url(request), content_type, content_id)
+            result["poster"] = detail.poster_url or _poster_url(
+                _base_url(request), content_type, content_id
+            )
         else:
             meta_data = cinemeta_meta(content_id, content_type)
             result = dict(meta_data) if meta_data else {
@@ -559,7 +613,7 @@ def meta(content_type: str, content_id: str, request: Request) -> dict[str, Any]
                 return {"meta": result}
             result["background"] = result.get("background") or detail.banner_url
             result["description"] = "\n\n".join(
-                part for part in (result.get("description"), _meter_text(detail)) if part
+                part for part in (result.get("description"), _status_text(detail)) if part
             )
         result["links"] = list(result.get("links") or []) + [
             {
@@ -583,10 +637,17 @@ def stream(content_type: str, content_id: str) -> dict[str, Any]:
         detail = _detail(slug, session)
         if not detail:
             return {"streams": []}
+        episode = _episode_label(content_type, content_id)
+        if episode:
+            name = "Moctale Series Meter" if detail.is_released else "Moctale Interest"
+            description = f"{detail.title} · {episode}\n{_status_text(detail)}"
+        else:
+            name = "Moctale Meter" if detail.is_released else "Moctale Interest"
+            description = _status_text(detail)
         streams: list[dict[str, Any]] = [
             {
-                "name": "Moctale Meter",
-                "description": f"{_meter_text(detail)}\nTap to open on Moctale",
+                "name": name,
+                "description": f"{description}\nTap to open on Moctale",
                 "externalUrl": detail.detail_url,
             }
         ]
@@ -601,17 +662,22 @@ def stream(content_type: str, content_id: str) -> dict[str, Any]:
                 }
             )
         count = len(detail.reviews)
-        streams.append(
-            {
-                "name": "Moctale Reviews",
-                "description": (
-                    f"Read {count} community reviews on Moctale"
-                    if count
-                    else "No community reviews yet — open Moctale for details"
-                ),
-                "externalUrl": detail.detail_url,
-            }
-        )
+        if count:
+            streams.append(
+                {
+                    "name": "Moctale Reviews",
+                    "description": f"Read {count} community reviews on Moctale",
+                    "externalUrl": detail.detail_url,
+                }
+            )
+        elif detail.is_released:
+            streams.append(
+                {
+                    "name": "Moctale Reviews",
+                    "description": "No community reviews yet — open Moctale for details",
+                    "externalUrl": detail.detail_url,
+                }
+            )
         return {"streams": streams}
     finally:
         session.close()

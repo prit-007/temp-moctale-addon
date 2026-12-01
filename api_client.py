@@ -128,10 +128,13 @@ class ContentDetail:
     meter: MeterData
     reviews: tuple[ReviewSnippet, ...] = field(default_factory=tuple)
     raw: dict[str, Any] = field(default_factory=dict)
+    is_released: bool = True
+    interest_count: int = 0
+    release_date: str | None = None
 
     def to_stremio(self) -> dict[str, Any]:
         """Return a Stremio ``meta`` shaped dictionary."""
-        return {
+        meta = {
             "id": self.slug,
             "type": self.kind,
             "name": self.title,
@@ -142,9 +145,13 @@ class ContentDetail:
             "description": self.synopsis,
             "cast": list(self.cast),
             "genres": list(self.genres),
-            "imdbRating": self.meter.score,
             "imdb_id": self.imdb_id,
         }
+        if self.is_released:
+            meta["imdbRating"] = f"{self.meter.score / 10:.1f}"
+        if self.release_date:
+            meta["released"] = f"{self.release_date}T00:00:00.000Z"
+        return meta
 
 
 @dataclass(frozen=True)
@@ -261,6 +268,16 @@ def _meter(raw: dict[str, Any]) -> MeterData:
         counts=counts,
         percentages=percentages,
     )
+
+
+def _release_fields(raw: dict[str, Any]) -> tuple[bool, int, str | None]:
+    event = next(
+        (entry for entry in raw.get("event_list") or [] if isinstance(entry, dict)),
+        {},
+    )
+    interest = int(event.get("event_interested_count") or 0)
+    start_date = event.get("start_date") or raw.get("release_date")
+    return bool(raw.get("is_released", True)), interest, str(start_date) if start_date else None
 
 
 def _normalize_review(raw: dict[str, Any]) -> ReviewSnippet:
@@ -388,6 +405,7 @@ def fetch_content_detail(
         payload = _request(session, f"/api/library/content/{slug}")
         if not isinstance(payload, dict):
             raise MoctaleError("Unexpected content detail response shape")
+        is_released, interest_count, release_date = _release_fields(payload)
         return ContentDetail(
             title=str(payload.get("name") or ""),
             slug=str(payload.get("slug") or slug),
@@ -411,6 +429,9 @@ def fetch_content_detail(
             meter=_meter(payload),
             reviews=tuple(_normalize_review(review) for review in payload.get("review_list", [])),
             raw=payload,
+            is_released=is_released,
+            interest_count=interest_count,
+            release_date=release_date,
         )
     finally:
         if not owner and hasattr(session, "close"):
