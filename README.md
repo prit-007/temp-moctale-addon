@@ -1,6 +1,8 @@
 # Moctale Stremio Add-on
 
-Serves Moctale catalogs, Stremio-compatible artwork, enriched metadata and Moctale Meter, interest and review cards to Stremio.
+Unofficial Stremio add-on that serves Moctale catalogs, Stremio-compatible artwork, enriched metadata and Moctale Meter, interest and review cards to Stremio.
+
+This project is not affiliated with Moctale or Stremio. It only reads Moctale's public data and links back to Moctale's detail pages.
 
 ## Run locally
 
@@ -18,7 +20,7 @@ In Stremio, use **Add Addon → Add URL** with that manifest URL. Catalogs use t
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `PUBLIC_URL` | derived from each request | Optional override for generated poster URLs |
+| `PUBLIC_URL` | derived from each request | Optional override for generated poster, logo and background URLs |
 | `CACHE_PATH` | `~/.local/state/moctale-stremio-addon/cache.sqlite3` | SQLite cache file |
 | `LOG_LEVEL` | `INFO` | Per-request log verbosity (`DEBUG`, `INFO`, `WARNING`) |
 | `PORT` | `7000` | Bind port used by the Docker entrypoint |
@@ -54,7 +56,10 @@ Every request logs a start and end line with a correlation ID, method, path, que
 
 | Route | Purpose |
 | --- | --- |
-| `GET /manifest.json` | Add-on manifest |
+| `GET /manifest.json` | Add-on manifest with logo and background |
+| `GET /logo.png` | Add-on icon (512x512) |
+| `GET /background.png` | Add-on background (1440x810) |
+| `GET /favicon.ico` | Same image as the add-on icon |
 | `GET /health` | Health check |
 | `GET /catalog/movie/moctale_trending.json` | Homepage movie rows |
 | `GET /catalog/series/moctale_series.json` | Homepage series rows |

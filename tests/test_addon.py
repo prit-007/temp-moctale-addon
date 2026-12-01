@@ -84,9 +84,21 @@ def make_detail(
 def test_manifest_exposes_catalogs_and_resources() -> None:
     manifest = client.get("/manifest.json").json()
     assert manifest["id"] == "org.moctale.stremio"
+    assert manifest["version"] == "1.2.0"
+    assert "Unofficial" in manifest["description"]
+    assert manifest["logo"].endswith("/logo.png")
+    assert manifest["background"].endswith("/background.png")
     assert {"catalog", "meta", "stream"} == {item["name"] for item in manifest["resources"]}
     catalog_ids = {item["id"] for item in manifest["catalogs"]}
     assert {"moctale_trending", "moctale_verdict", "moctale_genre", "moctale_search"} <= catalog_ids
+
+
+def test_manifest_assets_are_png() -> None:
+    for path in ("/logo.png", "/background.png"):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "image/png"
+        assert response.content.startswith(b"\x89PNG\r\n\x1a\n")
 
 
 def test_imdb_search_matches_title_and_year(monkeypatch: pytest.MonkeyPatch) -> None:

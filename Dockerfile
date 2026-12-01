@@ -10,6 +10,7 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY addon.py api_client.py cache_store.py poster.py ./
+COPY assets ./assets
 
 ENV CACHE_PATH=/app/data/cache.sqlite3
 EXPOSE 7000

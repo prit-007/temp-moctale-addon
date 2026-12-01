@@ -13,6 +13,7 @@ from datetime import date
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from difflib import SequenceMatcher
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 from urllib.request import Request as UrlRequest, urlopen
@@ -31,6 +32,9 @@ METAHUB_POSTER = "https://images.metahub.space/poster/small"
 IMDB_SUGGEST = "https://v2.sg.media-imdb.com/suggestion"
 SLUG_PREFIX = "moctale:"
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+ASSET_DIR = Path(__file__).with_name("assets")
+LOGO_PNG = (ASSET_DIR / "logo.png").read_bytes()
+BACKGROUND_PNG = (ASSET_DIR / "background.png").read_bytes()
 USER_AGENT = "Mozilla/5.0 (compatible; MoctaleStremioAddon/1.0)"
 FOUNDERS = {"bnftv", "pjexplained", "comicverse"}
 VERDICT_SWATCHES = {
@@ -556,10 +560,18 @@ def _filtered_items(
 
 MANIFEST: dict[str, Any] = {
     "id": "org.moctale.stremio",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "name": "Moctale",
-    "description": "Moctale-ranked catalogs, meter-badged posters, reviews and a one-click Moctale link.",
+    "description": (
+        "Unofficial Stremio add-on for Moctale, a community movie and series rating site. "
+        "Browse Moctale-ranked catalogs, see Meter scores with verdict breakdowns and "
+        "colored vote splits, interest counts for unreleased titles, genre vibe charts, "
+        "and founder or top community reviews. Matched IMDb titles keep normal Stremio "
+        "metadata and stream add-ons; unmatched titles use Moctale IDs and this add-on's "
+        "detail page."
+    ),
     "types": ["movie", "series"],
+    "behaviorHints": {"adult": False},
     "resources": [
         {"name": "catalog", "types": ["movie", "series"], "idPrefixes": ["moctale"]},
         {"name": "meta", "types": ["movie", "series"], "idPrefixes": ["tt", SLUG_PREFIX]},
@@ -628,6 +640,8 @@ def index() -> dict[str, Any]:
             "/meta/{type}/{id}.json",
             "/stream/{type}/{id}.json",
             "/poster/{type}/{id}.png",
+            "/logo.png",
+            "/background.png",
         ],
     }
 
@@ -638,8 +652,36 @@ def health() -> dict[str, Any]:
 
 
 @app.get("/manifest.json")
-def manifest() -> dict[str, Any]:
-    return MANIFEST
+def manifest(request: Request) -> dict[str, Any]:
+    base_url = _base_url(request)
+    return {
+        **MANIFEST,
+        "logo": f"{base_url}/logo.png",
+        "background": f"{base_url}/background.png",
+    }
+
+
+@app.get("/logo.png")
+def logo() -> Response:
+    return Response(
+        LOGO_PNG,
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=604800"},
+    )
+
+
+@app.get("/favicon.ico")
+def favicon() -> Response:
+    return logo()
+
+
+@app.get("/background.png")
+def background() -> Response:
+    return Response(
+        BACKGROUND_PNG,
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=604800"},
+    )
 
 
 @app.get("/catalog/{content_type}/{catalog_id}.json")
