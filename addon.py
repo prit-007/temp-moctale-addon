@@ -14,7 +14,7 @@ from dataclasses import replace
 from difflib import SequenceMatcher
 from typing import Any
 from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.request import Request as UrlRequest, urlopen
 
 from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -110,12 +110,16 @@ def _json_url(url: str) -> dict[str, Any] | None:
     for attempt in range(3):
         lookup_limiter.acquire()
         try:
-            request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+            request = UrlRequest(
+                url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}
+            )
             with urlopen(request, timeout=12) as response:
                 return json.load(response)
-        except Exception:
+        except Exception as exc:
             if attempt < 2:
                 time.sleep(0.3 * (2**attempt))
+            else:
+                logger.warning("lookup.failed url=%s error=%s", url, exc)
     return None
 
 
@@ -318,7 +322,7 @@ def _base_url(request: Request) -> str:
 
 
 def _poster_url(base_url: str, content_type: str, content_id: str) -> str:
-    return f"{base_url}/poster/{content_type}/{quote(content_id, safe=':')}.png"
+    return f"{base_url}/poster/{content_type}/{quote(content_id, safe='')}.png"
 
 
 def _preview(item: moctale.CatalogItem, base_url: str) -> dict[str, Any]:

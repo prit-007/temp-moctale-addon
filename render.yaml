@@ -2,17 +2,13 @@ services:
   - type: web
     name: moctale-stremio-addon
     runtime: docker
-    plan: starter
+    plan: free
     region: singapore
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
     autoDeploy: true
     envVars:
       - key: CACHE_PATH
-        value: /app/data/cache.sqlite3
+        value: /tmp/moctale-cache.sqlite3
       - key: LOG_LEVEL
         value: INFO
-    disk:
-      name: moctale-cache
-      mountPath: /app/data
-      sizeGB: 1

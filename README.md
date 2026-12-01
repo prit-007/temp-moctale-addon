@@ -37,10 +37,10 @@ Mount a volume at `/app/data` to keep the cache between container restarts. In D
 The repo includes `render.yaml`:
 
 1. In Render, choose **New → Blueprint** and connect this repository.
-2. Apply the blueprint. It creates a Docker web service on the Starter plan with a 1 GB disk at `/app/data` and health check `/health`.
+2. Apply the blueprint. It creates a Docker web service on the Free plan with health check `/health` and an ephemeral cache at `/tmp/moctale-cache.sqlite3`.
 3. After the first deploy, the manifest URL is `https://<service-name>.onrender.com/manifest.json`.
 
-The Starter plan avoids free-tier spin-down, which matters because the Stremio catalog's status checker polls the manifest regularly. To stay on the free plan, remove the `disk` block and set `plan: free` in `render.yaml`; the SQLite cache will then reset on each deploy/restart.
+The Free plan sleeps after inactivity, so the first request after a quiet period can take ~30 seconds while the service wakes. The SQLite cache is also ephemeral and resets on every deploy/restart; that only costs extra upstream lookups, not functionality. For always-on service and a persistent cache, change `plan` to `starter`, set `CACHE_PATH` to `/app/data/cache.sqlite3`, and add a 1 GB disk mounted at `/app/data`.
 
 ## Logs
 
@@ -71,9 +71,15 @@ Every request logs a start and end line with a correlation ID, method, path, que
 
 Moctale does not expose IMDb IDs. Catalog items are matched against IMDb's public suggestion endpoint by normalized title and year; the `tt` ID is cached and used as the Stremio ID so other stream add-ons keep working. Cinemeta's metadata-by-ID endpoint supplies Stremio metadata. The reverse lookup (IMDb ID → Moctale slug) powers the stream link and is cached in both directions. Titles with no confident match fall back to the custom ID `moctale:<slug>`.
 
-The `meta` handler enriches Cinemeta data, but Stremio prefers the first installed metadata add-on that handles `tt` IDs (usually Cinemeta). The `stream` handler is the reliable cross-platform "Moctale button": it does not depend on add-on priority.
+## Where the Moctale data appears
 
-Moctale is a hand-built catalog, so most IMDb titles are absent. The reverse lookup requires a confident title-and-year match and returns no streams for anything not on Moctale (negative results are cached for 6 hours), so no broken or misleading Moctale button appears. Catalog items that have no IMDb match use the custom ID `moctale:<slug>`; they work inside this add-on but other stream add-ons will not resolve them.
+Stremio does not merge detail-page metadata from multiple add-ons: it asks the add-ons that handle the item's ID and uses the first response (normally Cinemeta for `tt` IDs). Better Metadata has the same limitation, which is why it exposes its extra information as cards in the **Streams** section rather than replacing the detail page. This add-on does the same:
+
+- For a matched IMDb title, the item uses its `tt` ID, so the normal Stremio detail page and other stream add-ons (Torrentio, etc.) keep working. The Moctale Meter, top review and review-count cards appear under **Streams**.
+- For a title with no confident IMDb match, the item uses the custom ID `moctale:<slug>`. Stremio then uses this add-on's `meta` response, so the detail page shows Moctale artwork, synopsis, cast, genres and the review link. Other stream add-ons cannot resolve `moctale:` IDs, so those items only have Moctale links.
+- To make this add-on's `meta` response win for `tt` IDs instead of Cinemeta, it has to be moved above Cinemeta in Stremio's installed add-ons. That is not recommended: Stremio expects Cinemeta to be first, and other features break when it is moved.
+
+Moctale is a hand-built catalog, so most IMDb titles are absent. The reverse lookup requires a confident title-and-year match and returns no streams for anything not on Moctale (negative results are cached for 6 hours), so no broken or misleading Moctale card appears.
 
 ## Caching and rate limits
 
